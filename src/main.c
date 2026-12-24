@@ -17,6 +17,7 @@
 
 #include <esb.h>
 #include <hal/nrf_gpio.h>
+#include <hal/nrf_spis.h>
 #include <nrfx.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/spi.h>
@@ -35,8 +36,32 @@ LOG_MODULE_REGISTER(transmitter, LOG_LEVEL_INF);
 #define LINK_TYPE_DFU_STATUS 0x13U
 #define LINK_CONTROL_SYSTEM_OFF 0x01U
 #define LINK_CONTROL_POLL_ACK   0x02U
+/* RP2040 -> Transmitter: the keyboard goes DORMANT because the host is off.
+ * Instead of System OFF, stay in System ON idle and query the Receiver every
+ * HOST_SNIFF_INTERVAL_MS; on HOST_ON pulse MISO to wake the RP2040. */
+#define LINK_CONTROL_HOST_SLEEP 0x04U
+#define LINK_CONTROL_HOST_QUERY 0x05U
+#define LINK_ACK_TYPE_HOST_STATE 0x03U
+#define HOST_STATE_ON        0x02U
+#define HOST_SNIFF_INTERVAL_MS 1000U
+#define HOST_QUERY_BURST     4U
+#define HOST_QUERY_GAP_MS    2U
+#define HOST_WAKE_PULSE_MS   5U
+#define SPI_MISO_PIN         NRF_GPIO_PIN_MAP(0, 8)
 #define LINK_ACK_MAGIC       0x5AU
 #define LINK_ACK_TYPE_DFU    0x02U
+/* Local link status on MISO (never sent over the air): data[0] = 0 when the
+ * Receiver acknowledged a frame since boot, 1 when the last frame was
+ * dropped after every retry (dongle unpowered / PC 5 V cut). The RP2040 uses
+ * a persistent "down" to decide that the host is gone. */
+#define LINK_ACK_TYPE_LINK_STATUS 0x04U
+#define LINK_STATUS_UP       0x00U
+#define LINK_STATUS_DOWN     0x01U
+enum esb_link_state {
+	ESB_LINK_UNKNOWN = 0,
+	ESB_LINK_UP,
+	ESB_LINK_DOWN,
+};
 #define LINK_RF_CHANNEL      90U
 /* DFU OTA command range (0x10..0x1F). DFU frames are strictly ordered,
  * opaque protocol data owned by the RP2040 DFU handler; the RP2040 already
@@ -75,6 +100,9 @@ static struct esb_config esb_config = ESB_DEFAULT_CONFIG;
 static struct esb_payload esb_tx_payload;
 static struct esb_payload esb_rx_payload;
 static atomic_t esb_last_tx_succeeded;
+static atomic_t esb_link_state;
+/* Normal link: 6 hardware retransmits. Host-sleep queries use 2. */
+static uint8_t esb_retransmit_count = 6U;
 
 static struct k_spinlock spi_ack_lock;
 static struct link_frame spi_ack_response __aligned(4) = {
@@ -92,6 +120,7 @@ static atomic_t esb_tx_timeouts;
 static atomic_t esb_tx_dropped;
 static atomic_t radio_frame_in_flight;
 static atomic_t poweroff_pending;
+static atomic_t host_sleep_pending;
 static atomic_t last_spi_activity_uptime_ms;
 
 static struct link_frame last_spi_frame;
@@ -150,9 +179,27 @@ static void spi_ack_snapshot(struct link_frame *output)
 		return;
 	}
 
+	atomic_val_t const link = atomic_get(&esb_link_state);
+
+	if (link == ESB_LINK_DOWN) {
+		/* Any cached Receiver state is stale while nothing is heard. */
+		memset(output, 0, sizeof(*output));
+		output->magic = LINK_ACK_MAGIC;
+		output->version = LINK_VERSION;
+		output->type = LINK_ACK_TYPE_LINK_STATUS;
+		output->data[0] = LINK_STATUS_DOWN;
+		return;
+	}
+
 	k_spinlock_key_t key = k_spin_lock(&spi_ack_lock);
 	memcpy(output, &spi_ack_response, sizeof(*output));
 	k_spin_unlock(&spi_ack_lock, key);
+
+	if (link == ESB_LINK_UP && output->type == 0x00U) {
+		/* Receiver alive but nothing cached: say so explicitly. */
+		output->type = LINK_ACK_TYPE_LINK_STATUS;
+		output->data[0] = LINK_STATUS_UP;
+	}
 }
 
 static int esb_initialize(void)
@@ -173,7 +220,7 @@ static int esb_initialize(void)
 	esb_config.bitrate = ESB_BITRATE_2MBPS;
 	esb_config.tx_output_power = ESB_TX_POWER_8DBM;
 	esb_config.retransmit_delay = 450;
-	esb_config.retransmit_count = 6;
+	esb_config.retransmit_count = esb_retransmit_count;
 	esb_config.payload_length = sizeof(struct link_frame);
 	esb_config.selective_auto_ack = true;
 	esb_config.use_fast_ramp_up = true;
@@ -231,16 +278,93 @@ static void radio_thread(void)
 		 * 6 ESB hardware retransmits). If Receiver is disconnected or unreachable,
 		 * drop frame after max attempts to prevent 100% CPU lock and battery drain. */
 		uint32_t retries = 0;
+		bool sent = true;
 		while (esb_send_once(&frame) != 0) {
 			retries++;
 			if (retries >= ESB_MAX_TX_RETRIES ||
 			    atomic_get(&poweroff_pending) != 0) {
 				atomic_inc(&esb_tx_dropped);
+				sent = false;
 				break;
 			}
 			k_sleep(K_MSEC(RETRY_BACKOFF_MS));
 		}
+		if (sent) {
+			atomic_set(&esb_link_state, ESB_LINK_UP);
+		} else if (atomic_get(&poweroff_pending) == 0) {
+			atomic_set(&esb_link_state, ESB_LINK_DOWN);
+		}
 		atomic_set(&radio_frame_in_flight, 0);
+	}
+}
+
+/* One query burst. Returns true only on an explicit HOST_ON from the Receiver;
+ * stale payloads (LED, HOST_OFF) queued ahead of it are skipped by the later
+ * queries of the burst. A missing ACK ends the burst: no Receiver in range. */
+static bool host_query_burst(void)
+{
+	for (uint8_t i = 0; i < HOST_QUERY_BURST; ++i) {
+		struct link_frame const query = {
+			.magic = LINK_MAGIC,
+			.version = LINK_VERSION,
+			.type = LINK_TYPE_CONTROL,
+			.sequence = i,
+			.data = { LINK_CONTROL_HOST_QUERY },
+		};
+		struct link_frame reply;
+
+		k_spinlock_key_t key = k_spin_lock(&spi_ack_lock);
+		spi_ack_response.type = 0x00U;
+		k_spin_unlock(&spi_ack_lock, key);
+
+		if (esb_send_once(&query) != 0) {
+			return false;
+		}
+
+		/* The ACK payload (RX_RECEIVED) is handled in the same ESB event
+		 * pass that released esb_tx_done, so it is already cached. */
+		key = k_spin_lock(&spi_ack_lock);
+		memcpy(&reply, &spi_ack_response, sizeof(reply));
+		k_spin_unlock(&spi_ack_lock, key);
+
+		if (reply.type == LINK_ACK_TYPE_HOST_STATE &&
+		    reply.data[0] == HOST_STATE_ON) {
+			return true;
+		}
+		k_sleep(K_MSEC(HOST_QUERY_GAP_MS));
+	}
+	return false;
+}
+
+/* Keyboard is DORMANT: System ON idle (RTC only) between short query bursts.
+ * The SPI slave is shut down and MISO is driven low so the RP2040's
+ * rising-edge DORMANT wake on that line can only come from here. */
+static FUNC_NORETURN void host_sleep_sniff(void)
+{
+	esb_disable();
+	nrf_spis_disable(NRF_SPIS1);
+	nrf_gpio_cfg_output(SPI_MISO_PIN);
+	nrf_gpio_pin_clear(SPI_MISO_PIN);
+	esb_retransmit_count = 2U;
+
+	for (;;) {
+		k_sleep(K_MSEC(HOST_SNIFF_INTERVAL_MS));
+
+		if (esb_initialize() != 0) {
+			esb_disable();
+			continue;
+		}
+		bool const host_on = host_query_burst();
+		esb_disable();
+
+		if (host_on) {
+			nrf_gpio_pin_set(SPI_MISO_PIN);
+			k_busy_wait(HOST_WAKE_PULSE_MS * 1000U);
+			nrf_gpio_pin_clear(SPI_MISO_PIN);
+			/* Fresh boot restores SPIS and the normal link for the
+			 * rebooting RP2040. */
+			NVIC_SystemReset();
+		}
 	}
 }
 
@@ -321,7 +445,11 @@ static void spi_slave_thread(void)
 		}
 
 		if (spi_rx.type == LINK_TYPE_CONTROL &&
-		    spi_rx.data[0] == LINK_CONTROL_SYSTEM_OFF) {
+		    (spi_rx.data[0] == LINK_CONTROL_SYSTEM_OFF ||
+		     spi_rx.data[0] == LINK_CONTROL_HOST_SLEEP)) {
+			if (spi_rx.data[0] == LINK_CONTROL_HOST_SLEEP) {
+				atomic_set(&host_sleep_pending, 1);
+			}
 			memcpy(&last_spi_frame, &spi_rx, sizeof(spi_rx));
 			last_spi_frame_valid = true;
 			atomic_inc(&spi_frames);
@@ -412,6 +540,10 @@ int main(void)
 				POWEROFF_DRAIN_TIMEOUT_MS);
 			k_msgq_purge(&report_queue);
 			atomic_set(&radio_frame_in_flight, 0);
+		}
+
+		if (atomic_get(&host_sleep_pending) != 0) {
+			host_sleep_sniff();
 		}
 
 		/* Check CSN pin (P0.22) state before arming SENSE_LOW to prevent instant wake-up loop.
